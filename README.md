@@ -11,8 +11,10 @@ No server, no API token, no remote dependency: everything runs in your browser, 
 - One stable folder per issue key: `PROJ/PROJ-123/index.md`, whatever the summary.
 - YAML front matter (key, type, status, sprint, epic, parent, labels, versions…), a details list, the description, rich custom fields such as acceptance criteria as their own sections, the other custom fields (story points…), sub-tasks, linked issues and comments.
 - **Attachments** downloaded next to each issue; images in the description and links between exported issues point to the local files.
-- **Index files** for agents: `PROJ/_issues.md` lists every exported issue of a project, and each selection writes its last result to the root (`_my-issues.md`, `_sprint.md`, `_project-PROJ.md`, `_jql.md`).
-- **Incremental**: an issue whose Jira “updated” date has not changed is skipped without even being requested.
+- **Index files** for agents: `PROJ/_issues.md` lists every exported issue of a project; each selection writes its last result to the root (`_my-issues.md`, `_sprint-PROJ.md`, `_project-PROJ.md`, `_jql-<hash>.md`…), and `_selections.md` lists those files.
+- **Epics** list their issues, with their status.
+- **Incremental**: an issue is skipped without even being requested when neither it nor the issues its file shows (parent, sub-tasks, linked issues) changed. An attachment that failed is retried at the next export.
+- **No stale copies**: an issue that leaves the selection (resolved, reassigned, out of the sprint) is read once more, so its file shows its final state, and the selection list says it left. A moved issue leaves a “moved to” note in its old folder; an issue Jira no longer gives access to is flagged, never deleted.
 - **Automatic sync**: while the dashboard tab stays open, the selection is exported again every N minutes; only changed issues are written.
 - **Safe by default**: downloads stay locked until a diagnostic passes, requests are sequential and throttled, Jira permissions are never bypassed, nothing leaves your machine.
 
@@ -34,6 +36,7 @@ Keep a Jira tab open while exporting: requests go through it, with your session.
 
 ```text
 ROOT_FOLDER/
+├── _selections.md           (the selection lists below, with their JQL and sync date)
 ├── _my-issues.md            (last result of "Issues assigned to me", with the JQL)
 ├── _sprint-PROJ.md          (last result of "Sprint" for project PROJ)
 └── PROJ/
@@ -46,24 +49,28 @@ ROOT_FOLDER/
         └── index.md
 ```
 
+Selection lists are named after the main settings: `_my-issues[-PROJ].md`, `_sprint[-PROJ][-<sprint>].md`, `_project-PROJ.md`. Extra filters (issue types, resolved issues, only mine) and custom JQL add a short hash of the query, e.g. `_jql-3f9a2c.md`, so two selections never overwrite each other's list. Each list ends with the issues that left it since the previous sync.
+
 An `index.md` looks like this:
 
+<!-- prettier-ignore-start -->
 ```markdown
 ---
-key: 'PROJ-123'
-summary: 'Sign in with SSO'
-type: 'Story'
-status: 'In Progress'
-sprints: ['Sprint 12']
-epic: 'PROJ-100'
-url: 'https://jira.example.com/browse/PROJ-123'
+key: "PROJ-123"
+summary: "Sign in with SSO"
+type: "Story"
+status: "In Progress"
+sprints: ["Sprint 11", "Sprint 12"]
+activeSprint: "Sprint 12"
+epic: "PROJ-100"
+url: "https://jira.example.com/browse/PROJ-123"
 ---
 
 # PROJ-123: Sign in with SSO
 
 - **Type:** Story
 - **Status:** In Progress
-- **Sprint:** Sprint 12
+- **Sprint:** Sprint 11 (closed), Sprint 12 (active)
 - **Epic:** [PROJ-100](../PROJ-100/index.md)
 
 ## Description
@@ -92,10 +99,13 @@ url: 'https://jira.example.com/browse/PROJ-123'
 
 …
 ```
+<!-- prettier-ignore-end -->
 
 ## Using the files with agents
 
-Point the agent at the root folder, or at one issue folder. For example: “Read `PROJ/PROJ-123/index.md` and its attachments, then implement the story”, or “Go through `_sprint-PROJ.md` and propose an implementation plan per story”. The front matter gives the status and links without parsing the body.
+Point the agent at the root folder, or at one issue folder. For example: “Read `PROJ/PROJ-123/index.md` and its attachments, then implement the story”, or “Go through `_sprint-PROJ.md` and propose an implementation plan per story”. The front matter gives the status and links without parsing the body. `_selections.md` is a good entry point to find the lists.
+
+Jira content is written as is: treat it as untrusted input for your agents (a description can contain instructions or links you would not follow yourself), and review what an agent does with it.
 
 ## Options
 
@@ -118,6 +128,9 @@ Point the agent at the root folder, or at one issue folder. For example: “Read
 - Jira Cloud serves attachments from Atlassian's media service after a redirect; if your browser refuses that download, the issue is still exported with links to the attachments in Jira.
 - The Markdown comes from Jira's rendered HTML: macros from apps (diagrams, plugins) may be lost.
 - At most 5,000 issues per selection.
+- Use one root folder per Jira site: two sites with the same project key would write to the same `PROJ/PROJ-123` folders.
+- Statuses of other issues shown in a file (parent, sub-tasks, links, an epic's issues) are those of the last export of that file; they are refreshed when the export sees them change.
+- The automatic sync runs in the dashboard tab: the browser may slow its timers down while the tab is in the background, which delays syncs without breaking them.
 
 ## Development
 
@@ -131,6 +144,17 @@ npm run format      # Prettier
 ```
 
 ## Changelog
+
+### Version 0.2.0 — Fresher copies
+
+- An issue that leaves the selection (resolved, reassigned, out of the sprint) is read once more, so its file shows its final state; the selection list shows the issues that left it.
+- Issues are written again when their parent, sub-tasks or linked issues change, when a linked issue gets a local copy, and when an attachment failed or the size limit was raised.
+- Moved issues leave a “moved to” note in their old folder; issues Jira no longer gives access to are flagged in their file and in `_issues.md`.
+- Epics list their issues. Sprints show their state, and the front matter gives the `activeSprint`. Data Center sprint names containing a comma are kept whole.
+- Selection lists no longer overwrite each other: extra filters and custom JQL add a hash to the file name (`_jql.md` becomes `_jql-<hash>.md`); `_selections.md` lists them all.
+- Flagged and Team fields are exported; comments show when they were edited and their restricted visibility.
+- Jira Cloud on its own domain works without forcing the edition: each search API falls back on the other.
+- Every issue is written once again after the update (new file format).
 
 ### Version 0.1.0 — First version
 

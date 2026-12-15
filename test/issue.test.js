@@ -31,11 +31,11 @@ test('front matter and details summarize the issue', async () => {
   );
   assert.match(
     md,
-    /^---\nkey: "PROJ-7"\nsummary: "Summary of PROJ-7"\ntype: "Story"\nstatus: "In Progress"\npriority: "Medium"\nassignee: "Jane Roe"\nreporter: "John Doe"\nproject: "PROJ"\nsprints: \["Sprint 11", "Sprint 12"\]\nepic: "PROJ-1"\nlabels: \["backend"\]\nfixVersions: \["2.0"\]\n/,
+    /^---\nkey: "PROJ-7"\nsummary: "Summary of PROJ-7"\ntype: "Story"\nstatus: "In Progress"\npriority: "Medium"\nassignee: "Jane Roe"\nreporter: "John Doe"\nproject: "PROJ"\nsprints: \["Sprint 11", "Sprint 12"\]\nactiveSprint: "Sprint 12"\nepic: "PROJ-1"\nlabels: \["backend"\]\nfixVersions: \["2.0"\]\n/,
   );
   assert.match(md, /url: "https:\/\/jira\.example\.com\/jira\/browse\/PROJ-7"\n/);
   assert.match(md, /\n# PROJ-7: Summary of PROJ-7\n/);
-  assert.match(md, /- \*\*Sprint:\*\* Sprint 11, Sprint 12\n/);
+  assert.match(md, /- \*\*Sprint:\*\* Sprint 11 \(closed\), Sprint 12 \(active\)\n/);
   // The epic was not exported: it links to Jira.
   assert.match(
     md,
@@ -163,4 +163,51 @@ test('comments in order, with their author and date', async () => {
   );
   const without = await render(data, { options: { ...OPTIONS, comments: false } });
   assert.doesNotMatch(without, /Comments/);
+});
+
+test('Data Center sprint names may contain commas', async () => {
+  const md = await render(
+    issue('PROJ-7', {
+      fields: {
+        customfield_10100: [
+          'com.atlassian.greenhopper.service.sprint.Sprint@9[id=8,rapidViewId=2,state=FUTURE,name=Sprint 13, hardening,startDate=<null>,endDate=<null>,completeDate=<null>,sequence=8,goal=]',
+        ],
+      },
+    }),
+  );
+  assert.match(md, /sprints: \["Sprint 13, hardening"\]\n/);
+  assert.match(md, /- \*\*Sprint:\*\* Sprint 13, hardening \(future\)\n/);
+  assert.doesNotMatch(md, /activeSprint/);
+});
+
+test('Flagged and Team are shown with the other fields', async () => {
+  const md = await render(
+    issue('PROJ-7', {
+      names: { customfield_10200: 'Flagged', customfield_10201: 'Team' },
+      fields: {
+        customfield_10200: [{ value: 'Impediment' }],
+        customfield_10201: { name: 'Payments' },
+      },
+    }),
+  );
+  assert.match(md, /- \*\*Flagged:\*\* Impediment\n/);
+  assert.match(md, /- \*\*Team:\*\* Payments\n/);
+});
+
+test('comments say when they were edited and who may see them', async () => {
+  const data = issue('PROJ-7');
+  data.comments = [
+    {
+      id: '1',
+      author: { displayName: 'Ann' },
+      created: '2026-01-06T08:00:00.000+0100',
+      updated: '2026-01-08T17:30:00.000+0100',
+      visibility: { type: 'role', value: 'Developers' },
+      body: 'internal note',
+    },
+  ];
+  assert.match(
+    await render(data),
+    /### Ann — 2026-01-06 08:00 \(edited 2026-01-08 17:30\) · 🔒 Developers\n/,
+  );
 });

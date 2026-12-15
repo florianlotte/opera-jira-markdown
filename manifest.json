@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Jira → Markdown (Opera)",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Download your Jira issues (assigned to you, a sprint or a project) as local Markdown files, with comments and attachments.",
   "permissions": ["storage", "tabs", "scripting", "notifications"],
   "optional_host_permissions": ["https://*/*", "http://*/*"],

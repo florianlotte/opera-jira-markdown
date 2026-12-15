@@ -68,12 +68,26 @@ test('builds the JQL of each selection', async () => {
 
 test('each selection has its own list file at the root', async () => {
   const { run } = await loadDashboard();
-  const name = run('selectionFileName');
-  assert.equal(name({ scope: 'mine', project: '' }), '_my-issues.md');
-  assert.equal(name({ scope: 'sprint', project: '' }), '_sprint.md');
+  const name = (values) => run('selectionFileName')({ project: '', ...values });
+  // Main settings: readable names (those of 0.1.0).
+  assert.equal(name({ scope: 'mine' }), '_my-issues.md');
+  assert.equal(name({ scope: 'mine', project: 'web' }), '_my-issues-WEB.md');
+  assert.equal(name({ scope: 'sprint' }), '_sprint.md');
   assert.equal(name({ scope: 'sprint', project: 'web' }), '_sprint-WEB.md');
+  assert.equal(
+    name({ scope: 'sprint', project: 'WEB', sprint: 'Sprint 12' }),
+    '_sprint-WEB-Sprint-12.md',
+  );
   assert.equal(name({ scope: 'project', project: 'WEB' }), '_project-WEB.md');
-  assert.equal(name({ scope: 'jql', project: 'WEB' }), '_jql.md');
+  // Other filters and custom JQL: a hash of the query, so lists do not overwrite each other.
+  const bugs = name({ scope: 'project', project: 'WEB', types: 'Bug' });
+  const stories = name({ scope: 'project', project: 'WEB', types: 'Story' });
+  assert.match(bugs, /^_project-WEB-[0-9a-f]{6}\.md$/);
+  assert.notEqual(bugs, stories);
+  const a = name({ scope: 'jql', jql: 'key = A-1' });
+  assert.match(a, /^_jql-[0-9a-f]{6}\.md$/);
+  assert.notEqual(a, name({ scope: 'jql', jql: 'key = A-2' }));
+  assert.equal(a, name({ scope: 'jql', jql: 'key = A-1' }));
 });
 
 test('the form shows the fields of the selection and the JQL sent', async () => {

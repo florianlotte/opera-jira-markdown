@@ -80,5 +80,11 @@ const Store = (() => {
       for (const [key, value] of Object.entries(entries)) s.put(value, key);
     });
   }
-  return { open, getState, setState, getVersion, loadVersions, saveVersions };
+  /** Removes the entries of the given keys (an issue moved to another key). */
+  function deleteVersions(keys) {
+    return transact('versions', 'readwrite', (s) => {
+      for (const key of keys) s.delete(key);
+    });
+  }
+  return { open, getState, setState, getVersion, loadVersions, saveVersions, deleteVersions };
 })();

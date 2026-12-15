@@ -64,6 +64,23 @@ test('Cloud search pages with nextPageToken, and falls back to /search when miss
   );
 });
 
+test('a server site without /search (Cloud on its own domain) uses /search/jql', async () => {
+  const paths = [];
+  const { run } = await withTab((name, [address]) => {
+    const path = new URL(address).pathname;
+    paths.push(path);
+    return path.endsWith('/search/jql')
+      ? ok({ issues: [{ key: 'C-1', fields: {} }], isLast: true })
+      : { ok: false, status: 410 };
+  });
+  const found = await run('searchIssues')(SITE, 'x');
+  assert.deepEqual(
+    Array.from(found, (i) => i.key),
+    ['C-1'],
+  );
+  assert.deepEqual(paths, ['/jira/rest/api/2/search', '/jira/rest/api/2/search/jql']);
+});
+
 test('a refused JQL query reports Jira’s explanation', async () => {
   const { run } = await withTab(() => ({
     ok: false,

@@ -34,7 +34,7 @@ const LIMITS = {
   syncRetryMs: 30 * 1000, // next try when a sync could not start (another export running)
 };
 // Bumped when the Markdown layout changes, so issues are written again once.
-const FORMAT_VERSION = 1;
+const FORMAT_VERSION = 2;
 
 let root = null,
   active = false,
@@ -416,13 +416,29 @@ function selectionSettings() {
   };
 }
 const buildJql = () => jqlFromSettings(selectionSettings());
-/** File below the root listing the last result of a selection, for agents to start from. */
-function selectionFileName({ scope, project }) {
-  const key = safe(project.trim().toUpperCase(), 30);
-  if (scope === 'mine') return '_my-issues.md';
-  if (scope === 'sprint') return project.trim() ? `_sprint-${key}.md` : '_sprint.md';
-  if (scope === 'project') return `_project-${key}.md`;
-  return '_jql.md';
+/**
+ * File below the root listing the last result of a selection, for agents to start from. The
+ * main settings give a readable name (_my-issues.md, _sprint-PROJ.md, _project-PROJ.md); other
+ * filters, and any custom JQL, add a short hash of the query so selections do not overwrite
+ * each other's list.
+ */
+function selectionFileName(values, jql = jqlFromSettings(values)) {
+  const {
+    scope,
+    project = '',
+    sprint = '',
+    types = '',
+    mineOnly = false,
+    resolved = false,
+  } = values;
+  const tag = '-' + shortHash(jql).slice(0, 6);
+  if (scope === 'jql') return `_jql${tag}.md`;
+  let name = { mine: '_my-issues', sprint: '_sprint', project: '_project' }[scope];
+  if (project.trim()) name += '-' + safe(project.trim().toUpperCase(), 30);
+  const s = sprint.trim();
+  if (scope === 'sprint' && s && !/^open$/i.test(s)) name += '-' + safe(s, 30).replace(/\s+/g, '-');
+  const filtered = types.trim() || resolved || (scope !== 'mine' && mineOnly);
+  return name + (filtered ? tag : '') + '.md';
 }
 /** Shows the fields of the chosen selection and the JQL that will be sent. */
 function refreshSelection() {
@@ -1191,7 +1207,8 @@ async function downloadBinary(site, url, maxBytes) {
 
 // ---------------------------------------------------------------- Jira API
 
-const LIST_FIELDS = 'summary,updated,status,issuetype';
+// The related issues are listed too: their status and summary are part of an issue's file.
+const LIST_FIELDS = 'summary,updated,status,issuetype,parent,subtasks,issuelinks';
 function listItem(issue) {
   const f = issue.fields || {};
   return {
@@ -1200,38 +1217,73 @@ function listItem(issue) {
     updated: f.updated || '',
     status: f.status?.name || '',
     type: f.issuetype?.name || '',
+    epic: isEpicType(f.issuetype),
+    stamp: stampOf(f),
   };
 }
+const isEpicType = (type) => type?.name === 'Epic' || type?.hierarchyLevel === 1;
+/** Short, stable hash of a string (FNV-1a), for stamps and file names. */
+function shortHash(s) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 0x01000193);
+  return (h >>> 0).toString(16).padStart(8, '0');
+}
+/** Key, status and summary of the issues an issue's file shows: parent, sub-tasks, links. */
+function relatedOf(f) {
+  const out = [];
+  const add = (i) =>
+    i?.key && out.push(`${i.key}:${i.fields?.status?.name || ''}:${i.fields?.summary || ''}`);
+  add(f.parent);
+  (f.subtasks || []).forEach(add);
+  (f.issuelinks || []).forEach((l) => add(l.outwardIssue || l.inwardIssue));
+  return out;
+}
 /**
- * Issues matching a JQL query, as { key, summary, updated, status, type }. Cloud pages with
- * tokens (/search/jql); Data Center, and Cloud sites without it, with startAt (/search). The
- * returned array has a `total` when the server gives one.
+ * What an issue's file depends on, known from a search result: its `updated` date and the
+ * related issues it shows. `extra` adds what only the export reads (an epic's issues).
+ */
+const stampOf = (f, extra = []) =>
+  (f.updated || '') + '#' + shortHash([...relatedOf(f), ...extra].join('\n'));
+/**
+ * Issues matching a JQL query, as list items (see listItem). Cloud pages with tokens
+ * (/search/jql), Data Center with startAt (/search); each falls back on the other when the
+ * server lacks it (Cloud on its own domain, older Cloud sites). The returned array has a
+ * `total` when the server gives one.
  */
 async function searchIssues(site, jql, { max = LIMITS.maxIssues } = {}) {
-  const out = [];
   const pageSize = Math.min(max, LIMITS.searchPageSize);
-  const progress = () => setStatus(`Reading the issue list: ${out.length} issue(s)...`);
-  if (site.edition === 'cloud') {
+  const modes =
+    site.edition === 'cloud' ? [tokenSearch, offsetSearch] : [offsetSearch, tokenSearch];
+  for (const [i, search] of modes.entries()) {
     try {
-      let token = '';
-      do {
-        const r = await api(site, '/rest/api/2/search/jql', {
-          jql,
-          fields: LIST_FIELDS,
-          maxResults: pageSize,
-          ...(token && { nextPageToken: token }),
-        });
-        out.push(...(r.issues || []).map(listItem));
-        token = r.isLast ? '' : r.nextPageToken || '';
-        progress();
-      } while (token && out.length < max);
-      return out.slice(0, max);
+      return await search(site, jql, max, pageSize);
     } catch (e) {
-      if (e.code !== 404 && e.code !== 410) throw e;
-      trace('/search/jql unavailable: using /search');
-      out.length = 0;
+      if (i === modes.length - 1 || (e.code !== 404 && e.code !== 410)) throw e;
+      trace(`${search.name} unavailable (HTTP ${e.code}): trying the other search API`);
     }
   }
+}
+async function tokenSearch(site, jql, max, pageSize) {
+  const out = [];
+  let token = '';
+  do {
+    const r = await api(site, '/rest/api/2/search/jql', {
+      jql,
+      fields: LIST_FIELDS,
+      maxResults: pageSize,
+      ...(token && { nextPageToken: token }),
+    });
+    out.push(...(r.issues || []).map(listItem));
+    token = r.isLast ? '' : r.nextPageToken || '';
+    setStatus(`Reading the issue list: ${out.length} issue(s)...`);
+  } while (token && out.length < max);
+  if (token) log(`⚠ More than ${max} issues match: only the first ${max} are exported.`);
+  const result = out.slice(0, max);
+  result.truncated = !!token;
+  return result;
+}
+async function offsetSearch(site, jql, max, pageSize) {
+  const out = [];
   let startAt = 0,
     total;
   for (;;) {
@@ -1245,13 +1297,28 @@ async function searchIssues(site, jql, { max = LIMITS.maxIssues } = {}) {
     out.push(...issues.map(listItem));
     total = Number(r.total) || 0;
     startAt += issues.length;
-    progress();
+    setStatus(`Reading the issue list: ${out.length} issue(s)...`);
     if (!issues.length || startAt >= total || out.length >= max) break;
   }
   if (total > max) log(`⚠ ${total} issues match: only the first ${max} are exported.`);
   const result = out.slice(0, max);
   result.total = total;
+  result.truncated = total > max;
   return result;
+}
+/** Issues of an epic: "Epic Link" on Data Center, parent on Cloud; null when unavailable. */
+async function epicChildren(site, key) {
+  const clauses = [`"Epic Link" = ${quoteJql(key)}`, `parent = ${quoteJql(key)}`];
+  if (site.edition === 'cloud') clauses.reverse();
+  for (const clause of clauses) {
+    try {
+      return await searchIssues(site, `${clause} ORDER BY key ASC`, { max: 1000 });
+    } catch (e) {
+      if (isFatal(e)) throw e;
+      trace(`Epic ${key}: ${clause} refused (${e.message})`);
+    }
+  }
+  return null;
 }
 /** One issue with its rendered fields and field names, plus all its comments when asked. */
 async function fetchIssue(site, key, { comments = $('comments').checked } = {}) {
@@ -1299,13 +1366,29 @@ const shortDate = (s) => (s ? String(s).replace('T', ' ').slice(0, 16) : '');
 const names = (list) => (list || []).map((x) => x?.name || x?.value || '').filter(Boolean);
 const mdText = (s) => String(s || '').replace(/([\\*_`[\]|<>])/g, '\\$1');
 
-/** Sprint names from the Sprint field: objects (recent Jira) or "…[id=1,name=X,…]" strings. */
-function sprintNames(value) {
+// Keys that follow "name=" in Data Center's serialized sprints: the name ends before one of them,
+// so a name containing a comma is kept whole.
+const SPRINT_KEYS =
+  'startDate|endDate|completeDate|activatedDate|sequence|goal|autoStartStop|synced|incompleteIssuesDestinationId|rapidViewId|state|id';
+/**
+ * Sprints of the Sprint field as { name, state }: objects (Cloud, recent Data Center) or
+ * "…[id=1,rapidViewId=2,state=ACTIVE,name=X,startDate=…]" strings (older Data Center).
+ */
+function sprintsOf(value) {
   const list = Array.isArray(value) ? value : value ? [value] : [];
   return list
-    .map((s) => (typeof s === 'string' ? s.match(/[[,]name=([^,\]]*)/)?.[1] || '' : s?.name || ''))
-    .filter(Boolean);
+    .map((s) => {
+      if (typeof s !== 'string') return { name: s?.name || '', state: s?.state || '' };
+      const name =
+        s.match(new RegExp(`[[,]name=(.*?),(?:${SPRINT_KEYS})=`))?.[1] ??
+        s.match(/[[,]name=([^\]]*)\]/)?.[1] ??
+        '';
+      return { name, state: s.match(/[[,]state=([A-Za-z]+)/)?.[1] || '' };
+    })
+    .filter((sp) => sp.name)
+    .map((sp) => ({ name: sp.name, state: sp.state.toLowerCase() }));
 }
+const sprintNames = (value) => sprintsOf(value).map((sp) => sp.name);
 /** Readable text of a field value, or '' when it has none worth showing. */
 function fieldText(v) {
   if (v === null || v === undefined) return '';
@@ -1324,7 +1407,7 @@ function fieldText(v) {
 }
 // Custom fields left out: shown elsewhere (Sprint, Epic Link) or meaningless outside Jira.
 const HIDDEN_FIELDS =
-  /^(Sprint|Epic Link|Epic Name|Epic Status|Epic Colou?r|Epic Theme|Rank.*|Development|Flagged|Issue colou?r|Last Viewed|Parent Link|Team|Time in Status|\[CHART\].*)$/i;
+  /^(Sprint|Epic Link|Epic Name|Epic Status|Epic Colou?r|Epic Theme|Rank.*|Development|Issue colou?r|Last Viewed|Parent Link|Time in Status|\[CHART\].*)$/i;
 const RICH_HTML = /<(p|ul|ol|table|h[1-6]|pre|div|blockquote|br)\b/i;
 
 /**
@@ -1344,7 +1427,9 @@ function issueMarkdown(site, issue, ctx) {
     fieldNames = issue.names || {};
   const key = issue.key;
   const fieldId = (name) => Object.keys(fieldNames).find((id) => fieldNames[id] === name);
-  const sprints = sprintNames(f[fieldId('Sprint')]);
+  const sprintList = sprintsOf(f[fieldId('Sprint')]);
+  const sprints = sprintList.map((sp) => sp.name);
+  const activeSprint = sprintList.find((sp) => sp.state === 'active')?.name || '';
   const epicKey = fieldText(f[fieldId('Epic Link')]);
   const url = browseUrl(site, key);
 
@@ -1392,6 +1477,7 @@ function issueMarkdown(site, issue, ctx) {
       ['reporter', f.reporter && yaml(person(f.reporter))],
       ['project', yaml(f.project?.key || projectOf(key))],
       ['sprints', sprints.length && yamlList(sprints)],
+      ['activeSprint', activeSprint && yaml(activeSprint)],
       ['epic', epicKey && yaml(epicKey)],
       ['parent', f.parent?.key && yaml(f.parent.key)],
       ['labels', f.labels?.length && yamlList(f.labels)],
@@ -1414,7 +1500,10 @@ function issueMarkdown(site, issue, ctx) {
     ['Resolution', mdText(f.resolution?.name)],
     ['Assignee', mdText(person(f.assignee)) || '*Unassigned*'],
     ['Reporter', mdText(person(f.reporter))],
-    ['Sprint', mdText(sprints.join(', '))],
+    [
+      'Sprint',
+      mdText(sprintList.map((sp) => sp.name + (sp.state ? ` (${sp.state})` : '')).join(', ')),
+    ],
     ['Epic', epicKey && ref(epicKey)],
     [
       'Parent',
@@ -1472,6 +1561,15 @@ function issueMarkdown(site, issue, ctx) {
     })
     .filter(Boolean);
   if (links.length) out.push('## Linked issues', '', ...links, '');
+  if (issue.epicChildren?.length)
+    out.push(
+      `## Issues in this epic (${issue.epicChildren.length})`,
+      '',
+      ...issue.epicChildren.map(
+        (c) => `- ${ref(c.key, c.summary, c.status)}${c.type ? ` (${mdText(c.type)})` : ''}`,
+      ),
+      '',
+    );
 
   const files = f.attachment || [];
   if (files.length)
@@ -1490,7 +1588,16 @@ function issueMarkdown(site, issue, ctx) {
     out.push(`## Comments (${issue.comments.length})`, '');
     for (const c of issue.comments) {
       const body = c.html ? convert(c.html) : String(c.body || '').trim();
-      out.push(`### ${mdText(person(c.author)) || 'Unknown'} — ${shortDate(c.created)}`, '');
+      const edited =
+        c.updated && shortDate(c.updated) !== shortDate(c.created)
+          ? ` (edited ${shortDate(c.updated)})`
+          : '';
+      // Comments restricted to a role or group say so: an agent should not quote them anywhere.
+      const visibility = c.visibility?.value ? ` · 🔒 ${mdText(c.visibility.value)}` : '';
+      out.push(
+        `### ${mdText(person(c.author)) || 'Unknown'} — ${shortDate(c.created)}${edited}${visibility}`,
+        '',
+      );
       out.push(body || '*Empty comment.*', '');
     }
   }
@@ -1511,9 +1618,16 @@ const contentOptions = () => ({
 });
 /** Options that change the files written: changing one writes every issue again once. */
 function exportOptionsTag() {
-  return JSON.stringify([FORMAT_VERSION, contentOptions(), $('attachments').checked]);
+  const attachments = $('attachments').checked;
+  // A higher size limit downloads the attachments that were too large before.
+  return JSON.stringify([FORMAT_VERSION, contentOptions(), attachments && $('maxFileMb').value]);
 }
-function versionEntry(site, issue, optionsTag) {
+/**
+ * What was written for an issue. `stamp` is compared with search results to skip unchanged
+ * issues without a request; `unlinked` lists the issues it shows that had no local copy yet,
+ * `incomplete` that an attachment failed: both make the next export write it again.
+ */
+function versionEntry(issue, { optionsTag, stamp, unlinked = [], incomplete = false }) {
   const f = issue.fields;
   const fieldId = (name) => Object.keys(issue.names || {}).find((id) => issue.names[id] === name);
   return {
@@ -1521,22 +1635,33 @@ function versionEntry(site, issue, optionsTag) {
     project: projectOf(issue.key),
     summary: f.summary || '',
     type: f.issuetype?.name || '',
+    epic: isEpicType(f.issuetype),
     status: f.status?.name || '',
     assignee: person(f.assignee),
     sprints: sprintNames(f[fieldId('Sprint')]),
     updated: f.updated || '',
+    stamp,
+    unlinked,
+    incomplete,
     exportedAt: Date.now(),
     options: optionsTag,
   };
 }
-/** True when the issue on disk matches `updated` and the current options. No request made. */
-async function unchangedOnDisk(site, key, updated, state) {
-  if (!$('skip').checked || !updated) return false;
+/**
+ * True when the issue's file is up to date: same stamp and options, nothing left to retry or to
+ * link, and the file still on disk. No request made.
+ */
+async function unchangedOnDisk(site, key, stamp, state) {
+  if (!$('skip').checked || !stamp) return false;
   const prev = state.versions[versionKey(site, key)];
+  const nowLinkable = (k) => state.planned.has(k) || !!state.versions[versionKey(site, k)];
   return (
     !!prev &&
-    prev.updated === updated &&
+    prev.stamp === stamp &&
     prev.options === state.optionsTag &&
+    !prev.incomplete &&
+    !prev.gone &&
+    !(prev.unlinked || []).some(nowLinkable) &&
     (await fileExists(issueFile(key)))
   );
 }
@@ -1549,13 +1674,17 @@ async function attachmentOnDisk(a, parts) {
   const local = await localFileInfo(parts);
   return !!local && local.size === a.size && local.modified >= (Date.parse(a.created) || Infinity);
 }
-/** Downloads the attachments of an issue; returns attachment ID → local file name. */
+/**
+ * Downloads the attachments of an issue. Returns { map: attachment ID → local file name,
+ * failed: number of attachments that could not be saved (size limit excluded) }.
+ */
 async function exportAttachments(site, issue, dir) {
   const map = new Map();
   const list = issue.fields.attachment || [];
   const maxBytes = maxFileBytes();
   const used = new Set();
-  let reused = 0;
+  let reused = 0,
+    failed = 0;
   for (const a of list) {
     if (stopRequested()) break;
     if (!a.content) continue;
@@ -1571,7 +1700,8 @@ async function exportAttachments(site, issue, dir) {
       map.set(String(a.id), name);
     } catch (e) {
       if (isFatal(e)) throw e;
-      log(`  ✗ Attachment ${a.filename}: ${e.message}`);
+      failed++;
+      log(`  ✗ Attachment ${a.filename}: ${e.message} (retried at the next export)`);
     }
   }
   if (list.length)
@@ -1579,7 +1709,7 @@ async function exportAttachments(site, issue, dir) {
       `  📎 ${map.size}/${list.length} attachment(s)` +
         (reused ? `, ${reused} already on disk` : ''),
     );
-  return map;
+  return { map, failed };
 }
 /** Fetches and writes one issue. Returns { outcome: 'exported' | 'unchanged', key }. */
 async function exportOne(site, item, state) {
@@ -1587,29 +1717,113 @@ async function exportOne(site, item, state) {
   // A moved issue answers under its new key.
   const key = issue.key || item.key;
   if (key !== item.key) log(`  ↪ ${item.key} is now ${key}`);
-  if (await unchangedOnDisk(site, key, issue.fields.updated, state))
-    return { outcome: 'unchanged', key };
-  const dir = issueDir(key);
-  const attachments = $('attachments').checked
-    ? await exportAttachments(site, issue, dir)
-    : new Map();
-  if (stopRequested()) throw new ExportError('cancel', 'Stop requested');
-  // Issues already exported or part of this export are linked locally, the others to Jira.
-  const known = (other) =>
-    other === key || state.planned.has(other) || !!state.versions[versionKey(site, other)];
-  const linkTo = (other) => (known(other) ? relativeIssueLink(key, other) : null);
-  const md = issueMarkdown(site, issue, {
-    attachments,
-    linkTo,
-    options: contentOptions(),
-    exportedAt: new Date().toISOString(),
-  });
-  await writeFile([...dir, 'index.md'], md);
+  let extra = [];
+  if (isEpicType(issue.fields.issuetype)) {
+    const children = await epicChildren(site, key);
+    if (children) {
+      issue.epicChildren = children;
+      extra = children.map((c) => `${c.key}:${c.status}:${c.summary}`);
+    } else log(`  ! Issues of epic ${key} could not be listed`);
+  }
+  const stamp = stampOf(issue.fields, extra);
+  let outcome = 'unchanged';
+  if (!(await unchangedOnDisk(site, key, stamp, state))) {
+    const dir = issueDir(key);
+    const files = $('attachments').checked
+      ? await exportAttachments(site, issue, dir)
+      : { map: new Map(), failed: 0 };
+    if (stopRequested()) throw new ExportError('cancel', 'Stop requested');
+    // Issues already exported or part of this export are linked locally, the others to Jira.
+    const unlinked = new Set();
+    const linkTo = (other) => {
+      if (other === key || state.planned.has(other) || state.versions[versionKey(site, other)])
+        return relativeIssueLink(key, other);
+      unlinked.add(other);
+      return null;
+    };
+    const md = issueMarkdown(site, issue, {
+      attachments: files.map,
+      linkTo,
+      options: contentOptions(),
+      exportedAt: new Date().toISOString(),
+    });
+    await writeFile([...dir, 'index.md'], md);
+    const vkey = versionKey(site, key);
+    state.versions[vkey] = versionEntry(issue, {
+      optionsTag: state.optionsTag,
+      stamp,
+      unlinked: [...unlinked],
+      incomplete: files.failed > 0,
+    });
+    state.changed.add(vkey);
+    state.touched.add(projectOf(key));
+    outcome = 'exported';
+    log(`✓ ${key} ${issue.fields.summary || ''}`);
+  }
+  if (key !== item.key) await retireMovedKey(site, state, item.key, key);
+  return { outcome, key };
+}
+/** The old key of a moved issue: its entry goes, its folder points to the new key. */
+async function retireMovedKey(site, state, oldKey, newKey) {
+  const old = versionKey(site, oldKey);
+  if (!state.versions[old]) return;
+  delete state.versions[old];
+  state.changed.delete(old);
+  try {
+    await Store.deleteVersions([old]);
+  } catch (e) {
+    log('Export history not updated: ' + e.message);
+  }
+  state.touched.add(projectOf(oldKey));
+  // The old folder is kept (files are never deleted): its index.md says where the issue went.
+  const stub = [
+    '---',
+    `key: ${yaml(oldKey)}`,
+    `movedTo: ${yaml(newKey)}`,
+    `url: ${yaml(browseUrl(site, newKey))}`,
+    '---',
+    '',
+    `# ${oldKey} moved to ${newKey}`,
+    '',
+    `This issue is now [${newKey}](${relativeIssueLink(oldKey, newKey)}).`,
+    '',
+  ];
+  await writeFile(issueFile(oldKey), stub.join('\n'));
+}
+/** Reads a local text file, or null when it does not exist. */
+async function readText(parts) {
+  try {
+    let dir = root;
+    for (const segment of parts.slice(0, -1)) dir = await dir.getDirectoryHandle(segment);
+    return await (await (await dir.getFileHandle(parts.at(-1))).getFile()).text();
+  } catch {
+    return null;
+  }
+}
+const GONE_MARK = '> **⚠ No longer accessible in Jira**';
+/**
+ * An exported issue Jira refuses (deleted, restricted, moved out of reach): its entry and its
+ * file say so, once, so agents do not take it for a live issue. Nothing is deleted.
+ */
+async function markGone(site, state, key, reason) {
   const vkey = versionKey(site, key);
-  state.versions[vkey] = versionEntry(site, issue, state.optionsTag);
+  const entry = state.versions[vkey];
+  if (!entry || entry.gone) return;
+  const since = new Date().toISOString().slice(0, 10);
+  state.versions[vkey] = { ...entry, gone: `${reason}, since ${since}` };
   state.changed.add(vkey);
-  log(`✓ ${key} ${issue.fields.summary || ''}`);
-  return { outcome: 'exported', key };
+  state.touched.add(projectOf(key));
+  const parts = issueFile(key);
+  const text = await readText(parts);
+  if (text === null || text.includes(GONE_MARK)) return;
+  const banner = `${GONE_MARK} (${reason}, since ${since}): this copy may be outdated.\n\n`;
+  // After the front matter, which must stay at the very start of the file.
+  const end = text.startsWith('---\n') ? text.indexOf('\n---\n', 4) : -1;
+  const at = end < 0 ? 0 : end + 5;
+  await writeFile(
+    parts,
+    text.slice(0, at) + (at ? '\n' : '') + banner + text.slice(at).replace(/^\n/, ''),
+  );
 }
 async function saveVersions(state) {
   if (!state.changed.size) return;
@@ -1628,6 +1842,7 @@ const cell = (s) => mdText(s).replace(/\n/g, ' ');
 const byKey = (a, b) =>
   projectOf(a.key).localeCompare(projectOf(b.key)) ||
   Number(a.key.match(/\d+$/)) - Number(b.key.match(/\d+$/));
+const statusCell = (v) => (v.gone ? `⚠ ${cell(v.gone)} (was ${cell(v.status)})` : cell(v.status));
 /** PROJ/_issues.md: every issue of the project exported in this browser. */
 async function writeProjectIndex(site, project, versions) {
   const entries = Object.values(versions)
@@ -1637,24 +1852,31 @@ async function writeProjectIndex(site, project, versions) {
     `# ${project}: exported issues`,
     '',
     `${entries.length} issue(s) exported from <${site.base}>. Each issue is in \`<KEY>/index.md\`.`,
+    'Statuses are those of the last export; ⚠ marks issues Jira no longer gives access to.',
     '',
     '| Key | Type | Status | Summary | Assignee | Sprint | Updated |',
     '| --- | --- | --- | --- | --- | --- | --- |',
     ...entries.map(
       (v) =>
-        `| [${v.key}](${encodeURIComponent(safe(v.key))}/index.md) | ${cell(v.type)} | ${cell(v.status)} | ${cell(v.summary)} | ${cell(v.assignee)} | ${cell((v.sprints || []).join(', '))} | ${shortDate(v.updated)} |`,
+        `| [${v.key}](${encodeURIComponent(safe(v.key))}/index.md) | ${cell(v.type)} | ${statusCell(v)} | ${cell(v.summary)} | ${cell(v.assignee)} | ${cell((v.sprints || []).join(', '))} | ${shortDate(v.updated)} |`,
     ),
   ];
   await writeFile([safe(project), '_issues.md'], lines.join('\n') + '\n');
 }
+/** Link from the root folder to an issue: its local file when exported, else Jira. */
+const rootLink = (site, versions, key) =>
+  versions[versionKey(site, key)]
+    ? issueFile(key).map(encodeURIComponent).join('/')
+    : browseUrl(site, key);
 /** _my-issues.md, _sprint.md…: the issues of the last run of a selection, for agents. */
 async function writeSelectionFile(site, selection, versions) {
-  const rows = selection.issues.map((i) => {
-    const local = versions[versionKey(site, i.key)];
-    const link = local
-      ? issueFile(i.key).map(encodeURIComponent).join('/')
-      : browseUrl(site, i.key);
-    return `| [${i.key}](${link}) | ${cell(i.type)} | ${cell(i.status)} | ${cell(i.summary)} |`;
+  const rows = selection.issues.map(
+    (i) =>
+      `| [${i.key}](${rootLink(site, versions, i.key)}) | ${cell(i.type)} | ${cell(i.status)} | ${cell(i.summary)} |`,
+  );
+  const left = (selection.left || []).map((key) => {
+    const v = versions[versionKey(site, key)];
+    return `- [${key}](${rootLink(site, versions, key)})${v ? ` ${mdText(v.summary)} — *${v.gone ? cell(v.gone) : cell(v.status)}*` : ''}`;
   });
   const lines = [
     '---',
@@ -1671,8 +1893,36 @@ async function writeSelectionFile(site, selection, versions) {
     '',
     selection.issues.length ? '| Key | Type | Status | Summary |' : '*No issue matches.*',
     ...(selection.issues.length ? ['| --- | --- | --- | --- |', ...rows] : []),
+    ...(left.length ? ['', '## Left this selection since the previous sync', '', ...left] : []),
   ];
   await writeFile([selection.file], lines.join('\n') + '\n');
+}
+/** _selections.md: every selection list written to this folder, to find them. */
+async function writeSelectionsIndex(selection) {
+  const store = 'selections|' + (root?.name || '');
+  const known = (await idbGet(store).catch(() => null)) || {};
+  known[selection.file] = {
+    label: selection.label,
+    jql: selection.jql,
+    count: selection.issues.length,
+    synced: new Date().toISOString(),
+  };
+  await idbSet(store, known);
+  const lines = [
+    '# Selections',
+    '',
+    'Lists of issues written by the selections exported to this folder.',
+    '',
+    '| File | Selection | Issues | Synced | JQL |',
+    '| --- | --- | --- | --- | --- |',
+    ...Object.entries(known)
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(
+        ([file, s]) =>
+          `| [${file}](${encodeURIComponent(file)}) | ${cell(s.label)} | ${s.count} | ${shortDate(s.synced)} | \`${s.jql.replace(/[`|]/g, "'")}\` |`,
+      ),
+  ];
+  await writeFile(['_selections.md'], lines.join('\n') + '\n');
 }
 
 // ---------------------------------------------------------------- export loop
@@ -1707,18 +1957,25 @@ async function flushJob() {
   }
 }
 /**
- * Exports the targets ({ key, updated? }). Issues whose `updated` matches the copy on disk are
- * skipped without a request; the delay only separates issues actually downloaded.
- * Returns the reason the export stopped, or ''.
+ * Exports the targets (search results, or { key } alone). Issues whose stamp matches the copy on
+ * disk are skipped without a request; the delay only separates issues actually downloaded.
+ * Keys that failed or were not reached are added to `unfinished`. Returns the reason the export
+ * stopped, or ''.
  */
-async function exportPrepared(site, targets, delay, { useQueue = true, selection = null } = {}) {
+async function exportPrepared(
+  site,
+  targets,
+  delay,
+  { useQueue = true, selection = null, unfinished = new Set() } = {},
+) {
   const state = {
     versions: await Store.loadVersions(site.base),
     changed: new Set(),
     optionsTag: exportOptionsTag(),
     planned: new Set(targets.map((t) => t.key)),
+    touched: new Set(), // projects whose _issues.md must be written again
   };
-  const touched = new Set(); // projects with an issue written
+  for (const t of targets) unfinished.add(t.key);
   pageTimes.length = 0;
   jobFlushedAt = Date.now();
   counters.pending = targets.length;
@@ -1732,7 +1989,9 @@ async function exportPrepared(site, targets, delay, { useQueue = true, selection
     i++;
     let interrupted = false;
     try {
-      if (await unchangedOnDisk(site, item.key, item.updated, state)) {
+      // An epic's file lists its issues, which only the export reads: never skipped here.
+      const epic = item.epic || state.versions[versionKey(site, item.key)]?.epic;
+      if (!epic && (await unchangedOnDisk(site, item.key, item.stamp, state))) {
         counters.skipped++;
         trace(`= ${item.key} unchanged`);
       } else {
@@ -1740,15 +1999,14 @@ async function exportPrepared(site, targets, delay, { useQueue = true, selection
         if (stopRequested()) throw new ExportError('cancel', 'Stop requested');
         setStatus(`Exporting ${item.key} (${i}/${targets.length})...`);
         const started = performance.now();
-        const { outcome, key } = await exportOne(site, item, state);
+        const { outcome } = await exportOne(site, item, state);
         recordPageTime(performance.now() - started);
-        if (outcome === 'exported') {
-          counters.success++;
-          touched.add(projectOf(key));
-        } else counters.skipped++;
+        if (outcome === 'exported') counters.success++;
+        else counters.skipped++;
         await saveVersions(state);
       }
       consecutiveFailures = 0;
+      unfinished.delete(item.key);
       if (useQueue) await completeJob(item.key);
     } catch (e) {
       if (e.kind === 'cancel') interrupted = true;
@@ -1756,6 +2014,11 @@ async function exportPrepared(site, targets, delay, { useQueue = true, selection
         counters.skipped++;
         consecutiveFailures = 0;
         log(`⊘ ${item.key}: skipped, ${e.message}`);
+        await markGone(site, state, item.key, e.code ? `HTTP ${e.code}` : e.message).catch((err) =>
+          log(`  ${item.key}: not marked as inaccessible: ${err.message}`),
+        );
+        await saveVersions(state);
+        unfinished.delete(item.key);
         if (useQueue) await completeJob(item.key);
       } else if (FATAL_KINDS.has(e.kind)) {
         stopReason = e.message;
@@ -1781,14 +2044,17 @@ async function exportPrepared(site, targets, delay, { useQueue = true, selection
   } catch {
     /* no receiver */
   }
-  for (const project of touched)
+  for (const project of state.touched)
     await writeProjectIndex(site, project, state.versions).catch((e) =>
       log(`${project}/_issues.md not written: ${e.message}`),
     );
   if (selection)
-    await writeSelectionFile(site, selection, state.versions).catch((e) =>
-      log(`${selection.file} not written: ${e.message}`),
-    );
+    try {
+      await writeSelectionFile(site, selection, state.versions);
+      await writeSelectionsIndex(selection);
+    } catch (e) {
+      log(`${selection.file} not written: ${e.message}`);
+    }
   return stopReason;
 }
 /**
@@ -1829,7 +2095,8 @@ async function run(mode, { auto = false } = {}) {
     const delay = delayConfig();
     maxFileBytes();
     let targets = [],
-      selection = null;
+      selection = null,
+      memory = null; // where the selection's keys are kept between runs
     if (mode === 'resume') {
       const job = await idbGet('job');
       if (!job || job.signature !== diagnosticSignature)
@@ -1849,9 +2116,18 @@ async function run(mode, { auto = false } = {}) {
           : '');
       if (!auto) log(`Selection: ${label} — ${jql}`);
       setStatus('Reading the issue list...');
-      targets = await searchIssues(site, jql);
-      selection = { label, jql, file: selectionFileName(values), issues: [...targets] };
-      if (!auto || !targets.length) log(`${targets.length} issue(s) in the selection.`);
+      const found = await searchIssues(site, jql);
+      const file = selectionFileName(values, jql);
+      // Issues of the previous run that no longer match (resolved, reassigned, out of the
+      // sprint…) are read once more, so their file shows their final state.
+      memory = { key: `selection|${site.base}|${root.name}|${file}`, found };
+      const previous = (await idbGet(memory.key))?.keys || [];
+      const current = new Set(found.map((i) => i.key));
+      const left = found.truncated ? [] : previous.filter((k) => !current.has(k));
+      selection = { label, jql, file, issues: [...found], left };
+      targets = [...found, ...left.map((key) => ({ key }))];
+      if (!auto || !found.length) log(`${found.length} issue(s) in the selection.`);
+      if (left.length) log(`${left.length} issue(s) left the selection: read once more.`);
     }
     targets = [...new Map(targets.map((t) => [t.key, t])).values()];
     if (!targets.length && !selection) throw Error('No issue to export.');
@@ -1860,7 +2136,21 @@ async function run(mode, { auto = false } = {}) {
       setResumeCount(targets.length);
     }
     setStatus(`Exporting ${targets.length} issue(s)...`);
-    const stopReason = await exportPrepared(site, targets, delay, { useQueue: !auto, selection });
+    const unfinished = new Set();
+    const stopReason = await exportPrepared(site, targets, delay, {
+      useQueue: !auto,
+      selection,
+      unfinished,
+    });
+    // A complete run becomes the reference for the next one; issues that left the selection
+    // and could not be read stay in it, to be tried again.
+    if (memory && !stopReason && !cancel && !memory.found.truncated)
+      await idbSet(memory.key, {
+        keys: [
+          ...memory.found.map((i) => i.key),
+          ...selection.left.filter((k) => unfinished.has(k)),
+        ],
+      }).catch((e) => log('Selection not remembered: ' + e.message));
     result = { stopReason, error: '', ...counters };
     const summary = `${counters.success} written, ${counters.skipped} unchanged or skipped, ${counters.failed} failed`;
     if (!auto) {
@@ -1907,7 +2197,7 @@ async function simulate() {
     const issues = await searchIssues(site, jql);
     const versions = await Store.loadVersions(site.base);
     const unchanged = issues.filter(
-      (i) => versions[versionKey(site, i.key)]?.updated === i.updated,
+      (i) => versions[versionKey(site, i.key)]?.stamp === i.stamp,
     ).length;
     log(
       `Simulation: ${issues.length} issue(s) for ${jql} — ${issues.length - unchanged} to download, ${unchanged} unchanged since the last export. Nothing written.`,
