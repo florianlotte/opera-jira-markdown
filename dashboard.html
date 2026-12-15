@@ -1,0 +1,270 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Jira → Markdown</title>
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <main>
+      <header>
+        <div class="eyebrow">OPERA EXTENSION · JIRA</div>
+        <h1>Jira <span>→ Markdown</span></h1>
+        <p>
+          Your issues as local Markdown files, ready to hand to a coding agent, using your existing
+          Jira session.
+        </p>
+      </header>
+      <section class="panel">
+        <h2>1. Jira site</h2>
+        <label for="site">URL of any Jira page (an issue, a board, a project)</label
+        ><input id="site" type="url" placeholder="https://jira.example.com/browse/PROJ-123" />
+        <div class="grid">
+          <div>
+            <label for="edition">Edition</label
+            ><select id="edition">
+              <option value="auto" selected>Auto-detect</option>
+              <option value="cloud">Jira Cloud</option>
+              <option value="server">Jira Server / Data Center</option>
+            </select>
+          </div>
+        </div>
+        <div class="buttonrow">
+          <button id="allow" class="outline">Allow this site</button
+          ><span id="permission" class="muted"></span>
+        </div>
+      </section>
+      <section class="panel">
+        <h2>2. Issues to export</h2>
+        <div class="grid">
+          <div>
+            <label for="scope">Selection</label
+            ><select id="scope">
+              <option value="mine" selected>Issues assigned to me</option>
+              <option value="sprint">Sprint</option>
+              <option value="project">Project</option>
+              <option value="jql">Custom JQL</option>
+            </select>
+          </div>
+          <div data-scopes="mine sprint project">
+            <label for="project">Project key <small id="projectNeed">(optional)</small></label
+            ><input id="project" placeholder="PROJ" autocapitalize="characters" />
+          </div>
+          <div data-scopes="sprint">
+            <label for="sprint">Sprint</label
+            ><input id="sprint" placeholder="open sprints, or a sprint ID or name" />
+          </div>
+          <div data-scopes="mine sprint project">
+            <label for="types">Issue types (optional)</label
+            ><input id="types" placeholder="all types, or e.g. Story, Bug" />
+          </div>
+        </div>
+        <div class="grid" data-scopes="mine sprint project">
+          <label class="check" data-scopes="sprint project"
+            ><input type="checkbox" id="mineOnly" /><span>Only issues assigned to me</span></label
+          ><label class="check"
+            ><input type="checkbox" id="resolved" /><span
+              >Include resolved issues <small>(done, closed…)</small></span
+            ></label
+          >
+        </div>
+        <div data-scopes="jql">
+          <label for="jql">JQL</label
+          ><textarea
+            id="jql"
+            rows="3"
+            placeholder="project = PROJ AND fixVersion = 2.0 ORDER BY key"
+          ></textarea>
+        </div>
+        <code id="jqlPreview" class="jqlPreview" title="Query sent to Jira"></code>
+      </section>
+      <section class="panel">
+        <h2>3. Destination and content</h2>
+        <div class="buttonrow">
+          <button id="folder">Choose local root folder</button
+          ><strong id="folderName">No folder selected</strong>
+        </div>
+        <p class="hint">
+          Each issue is written to <code>PROJ/PROJ-123/index.md</code>, its attachments to
+          <code>PROJ/PROJ-123/_attachments/</code>. The browser asks for explicit permission; the
+          folder is remembered locally and may need to be confirmed again.
+        </p>
+        <div class="grid">
+          <label class="check"
+            ><input type="checkbox" id="attachments" checked /><span
+              >Download attachments <small>and the images of the description</small></span
+            ></label
+          >
+          <div class="inline">
+            <label for="maxFileMb">Maximum size per file</label
+            ><input
+              id="maxFileMb"
+              type="number"
+              min="1"
+              max="2048"
+              step="1"
+              value="50"
+              inputmode="numeric"
+            /><span class="muted">MB</span>
+          </div>
+          <label class="check"
+            ><input type="checkbox" id="comments" checked /><span>Include comments</span></label
+          ><label class="check"
+            ><input type="checkbox" id="customFields" checked /><span
+              >Include custom fields <small>acceptance criteria, story points…</small></span
+            ></label
+          >
+        </div>
+        <details class="advanced">
+          <summary>Advanced options</summary>
+          <div class="grid">
+            <label class="check"
+              ><input type="checkbox" id="frontmatter" checked /><span
+                >Add YAML front matter</span
+              ></label
+            ><label class="check"
+              ><input type="checkbox" id="skip" checked /><span
+                >Skip unchanged issues
+                <small
+                  >based on the issue's “updated” date recorded in this browser; changing content
+                  options re-exports issues once</small
+                ></span
+              ></label
+            >
+          </div>
+          <h3>Delay between issues</h3>
+          <p class="hint">
+            The wait happens between two issues downloaded from Jira; unchanged issues are skipped
+            without a request and without waiting.
+          </p>
+          <div class="grid three">
+            <div>
+              <label for="delayMode">Delay mode</label
+              ><select id="delayMode">
+                <option value="fixed">Fixed (minimum value)</option>
+                <option value="random">Random (between min and max)</option>
+              </select>
+            </div>
+            <div>
+              <label for="delayMin">Minimum (seconds)</label
+              ><input
+                id="delayMin"
+                type="number"
+                min="0"
+                max="3600"
+                step="0.1"
+                value="0.5"
+                inputmode="decimal"
+              />
+            </div>
+            <div>
+              <label for="delayMax">Maximum (seconds)</label
+              ><input
+                id="delayMax"
+                type="number"
+                min="0"
+                max="3600"
+                step="0.1"
+                value="0.5"
+                inputmode="decimal"
+              />
+            </div>
+          </div>
+          <p id="delaySummary" class="hint" role="status">
+            Fixed delay: 0.5 second between issues.
+          </p>
+        </details>
+      </section>
+      <section class="panel" id="securityPanel">
+        <h2>4. Diagnostic and download authorization</h2>
+        <p class="hint">
+          Security: downloads are <strong>disabled by default</strong>, including after a browser
+          restart. The diagnostic exports no issue; it only creates a small temporary test file in
+          the chosen folder, then deletes it.
+        </p>
+        <div class="buttonrow">
+          <button id="diagnose" class="secondary">Run diagnostic</button
+          ><button id="enable" disabled>Enable downloads</button
+          ><button id="disable" class="danger" disabled>Disable downloads</button>
+        </div>
+        <p id="downloadState" class="lockState" role="status">🔒 Downloads disabled</p>
+        <div id="diagnosticResults" class="diagnosticResults" aria-live="polite">
+          No diagnostic run yet.
+        </div>
+      </section>
+      <section class="panel">
+        <h2>5. Export</h2>
+        <p id="exportHint" class="nextStep" role="status"></p>
+        <div class="buttonrow">
+          <button id="query">Export selection</button
+          ><button id="current" class="secondary">Export current issue</button
+          ><button id="simulate" class="outline">Simulate</button
+          ><button id="resume" class="secondary" disabled>Resume</button
+          ><button id="stop" class="danger" disabled>Stop</button>
+        </div>
+        <p id="currentIssue" class="hint"></p>
+        <div class="buttonrow">
+          <label class="check"
+            ><input type="checkbox" id="autoSync" /><span
+              >Automatic: sync the selection every</span
+            ></label
+          ><span class="inline"
+            ><input
+              id="syncMinutes"
+              type="number"
+              min="1"
+              max="1440"
+              step="1"
+              value="15"
+              inputmode="numeric"
+              aria-label="Minutes between two syncs"
+            /><span class="muted">minutes while this tab stays open</span></span
+          >
+        </div>
+        <p id="syncState" class="hint" role="status"></p>
+      </section>
+      <section class="panel">
+        <div class="buttonrow spread">
+          <h2>Log</h2>
+          <div class="buttonrow">
+            <label class="check" title="Write every request and export step to the log"
+              ><input type="checkbox" id="debug" /><span>Debug trace</span></label
+            >
+            <button id="saveLog" class="outline small" title="Save the log as a text file">
+              Save log
+            </button>
+            <button id="clear" class="outline small">Clear log</button>
+          </div>
+        </div>
+        <pre id="log" role="log"></pre>
+      </section>
+      <footer>
+        Files stay on your disk. The extension sends no data to any third-party service. Respect
+        your organization's permissions and rules.
+      </footer>
+    </main>
+    <!-- Kept in view at the bottom of the window, so progress is visible from any section. -->
+    <div class="statusbar">
+      <div class="statusbarInner">
+        <div class="statusline">
+          <span id="barLock" class="chip">🔒 Locked</span>
+          <span id="status" role="status">Ready.</span>
+        </div>
+        <progress id="progress" value="0" max="100"></progress>
+        <div class="stats">
+          <span id="count">0 issues exported</span><span id="skipped">0 unchanged</span
+          ><span id="errors">0 errors</span><span id="queue">0 pending</span
+          ><span
+            id="pace"
+            title="Average time per downloaded issue over the last 50, pause excluded"
+          ></span>
+        </div>
+      </div>
+    </div>
+    <script src="store.js"></script>
+    <script src="jira-url.js"></script>
+    <script src="markdown.js"></script>
+    <script src="dashboard.js"></script>
+  </body>
+</html>

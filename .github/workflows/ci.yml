@@ -1,0 +1,80 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    name: Format, lint and test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - name: Validate manifest.json
+        run: jq -e '.manifest_version == 3 and (.version | test("^[0-9]+\\.[0-9]+\\.[0-9]+$"))' manifest.json
+      - run: npm run format:check
+      - run: npm run lint
+      - run: npm test
+
+  package:
+    name: Build the extension zip
+    needs: check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build zip
+        run: |
+          zip -X opera-jira-markdown.zip manifest.json background.js store.js jira-url.js dashboard.html dashboard.js markdown.js style.css README.md icons/*.png
+          unzip -l opera-jira-markdown.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: opera-jira-markdown
+          path: opera-jira-markdown.zip
+
+  release:
+    name: Publish the GitHub release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: opera-jira-markdown
+      - name: Check the tag matches manifest.json
+        run: |
+          version=$(jq -r .version manifest.json)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match manifest version $version"
+            exit 1
+          fi
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          # Release notes: the README section of this version.
+          awk -v v="$version" '
+            $0 ~ "^### Version " v "( |$)" { on = 1; next }
+            on && /^##/ { exit }
+            on { print }
+          ' README.md > notes.md
+          gh release create "$GITHUB_REF_NAME" opera-jira-markdown.zip \
+            --title "Version $version" --notes-file notes.md --verify-tag
